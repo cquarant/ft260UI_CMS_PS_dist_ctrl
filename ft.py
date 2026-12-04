@@ -2,8 +2,24 @@ from ft_function import *
 import struct
 import platform
 import time
+import os
 if platform.uname()[0] == "Linux":
     import smbus2
+    from smbus2 import i2c_msg
+
+
+    def _i2c_write(handle, addr, data_bytes):
+        """Raw I2C write using I2C_RDWR"""
+        msg = i2c_msg.write(addr, list(data_bytes))
+        handle.i2c_rdwr(msg)
+
+
+    def _i2c_read(handle, addr, length):
+        """Raw I2C read using I2C_RDWR"""
+        msg = i2c_msg.read(addr, length)
+        handle.i2c_rdwr(msg)
+        return bytes(msg)
+
 
 _callback = None
 _ftlib = None
@@ -66,22 +82,43 @@ def find_device_in_paths_windows(vid, pid):
 
 def find_device_in_paths_linux(vid, pid):
 
-    # Iterate through the /dev/i2c-n devices
-    for i2c_device_number in range(99):  # Assuming you have 99 i2c-n devices, adjust as per your setup
+    print("starting i2c scan", vid, pid)
+
+    # Collect only real /dev/i2c-* devices
+    try:
+        i2c_buses = sorted(
+            int(dev.split('-')[1])
+            for dev in os.listdir('/dev')
+            if dev.startswith('i2c-')
+        )
+    except Exception:
+        return False
+
+    for bus_num in i2c_buses:
         try:
-            bus = smbus2.SMBus(i2c_device_number)
-            vid_read = bus.read_byte_data(0x50, 2)
-            vid_read |= bus.read_byte_data(0x50, 3) << 8
-            pid_read = bus.read_byte_data(0x50, 4)
-            pid_read |= bus.read_byte_data(0x50, 5) << 8
-            if vid_read == vid and pid_read == pid:
-                print(f"Found matching device at /dev/i2c-{i2c_device_number}")
-                return True, i2c_device_number
-            bus.close()
-        except FileNotFoundError:
-            pass
+            with smbus2.SMBus(bus_num) as bus:
+
+                # helper: raw register read
+                def read_reg(reg):
+                    write = i2c_msg.write(0x50, [reg])
+                    read = i2c_msg.read(0x50, 1)
+                    bus.i2c_rdwr(write, read)
+                    return list(read)[0]
+
+                vid_read  = read_reg(2)
+                vid_read |= read_reg(3) << 8
+
+                pid_read  = read_reg(4)
+                pid_read |= read_reg(5) << 8
+
+                if vid_read == vid and pid_read == pid:
+                    print(f"Found matching device at /dev/i2c-{bus_num}")
+                    return True, bus_num
+
         except OSError:
+            # Ignore buses that don't respond properly
             pass
+
     return False
 
 
@@ -230,14 +267,14 @@ def ftI2cWrite_linux(handle, i2cDev, data):
 
     if _ftlib is None:
         return None
-    # Write data
+
     data_int = list(data)
-    if len(data_int) == 1:
-        handle.write_byte(i2cDev, data_int[0])
-    elif len(data_int) == 2:
-        handle.write_byte_data(i2cDev, data_int[0], data_int[1])
-    else:
-        raise ArgumentError("Data length must be 1")
+
+    if len(data_int) < 1:
+        raise ArgumentError("Data length must be >= 1")
+
+    # Raw I2C write
+    _i2c_write(handle, i2cDev, data_int)
 
     if _callback is not None:
         unpackstr = "<" + "B" * len(data)
@@ -245,10 +282,8 @@ def ftI2cWrite_linux(handle, i2cDev, data):
         msg = ""
         for i in writetuple:
             msg += hex(i) + " "
-
         _callback(['Write', hex(i2cDev), msg, "", hex(0)])
 
-    # We have to cut return buffer at this point because last byte is \0 closing the string
     return 0, len(data), data, 0
 
 
@@ -295,35 +330,26 @@ def ftI2cRead_windows(handle, i2cDev, flag, readLen):
 
 
 def ftI2cRead_linux(handle, i2cDev, readLen):
-    """
-    Read data
-    :param handle:
-    :param i2cDev:
-    :param readLen:
-    :return:
-    """
     global _callback
 
     if _ftlib is None:
         return None
 
-    if readLen != 1:
-        raise ArgumentError("readLen must be 1")
+    if readLen < 1:
+        raise ArgumentError("readLen must be >= 1")
 
-    byte = handle.read_byte(i2cDev)
-    byte = int.to_bytes(byte, 1, 'big')
+    # Raw I2C read
+    byte = _i2c_read(handle, i2cDev, readLen)
 
-    # Logging block. If enabled, data is valid and there is data
     if _callback is not None:
         unpackstr = "<" + "B" * len(byte)
         readtuple = struct.unpack(unpackstr, byte)
         msg = ""
         for i in readtuple:
             msg += hex(i) + " "
-
         _callback(['Read', hex(i2cDev), msg, "", hex(0)])
 
-    return 0, 1, byte, 0
+    return 0, readLen, byte, 0
 
 
 def openFtAsUart(Vid, Pid):
